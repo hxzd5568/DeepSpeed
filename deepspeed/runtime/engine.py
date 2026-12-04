@@ -3028,7 +3028,10 @@ class DeepSpeedEngine(Module):
 
     def _get_rank_zero_ckpt_name(self, checkpoints_path, tag, mp_rank, dp_rank, bf16_mode):
         file_prefix = self._get_zero_ckpt_prefix(dp_rank, bf16_mode=bf16_mode)
-        plain_suffix = "_plain" if self._async_plain_optim_layout_enabled() else ""
+        if self._async_lsb16_layout_enabled():
+            plain_suffix = "_lsb16"
+        else:
+            plain_suffix = "_plain" if self._async_plain_optim_layout_enabled() else ""
         zero_ckpt_name = os.path.join(
             checkpoints_path,
             str(tag),
@@ -3438,6 +3441,15 @@ class DeepSpeedEngine(Module):
         host I/O and never touches the GPU."""
         return self._async_load_enabled()
 
+    def _async_lsb16_layout_enabled(self):
+        """lsb16 checkpoint layout (on top of async_load): the fp32 master
+        partitions are stored as (lsb16 + flag heads [+ tail]) exact streams
+        and merged back on the GPU at apply time; the fp16/bf16 partition
+        (ds_tensor) serves as the high-bit container. Stage 3 only."""
+        config = getattr(self._config, 'datastates_config', None)
+        return (self._async_load_enabled() and self.zero_optimization_partition_weights()
+                and bool(getattr(config, 'lsb16', False)))
+
     def _run_staged_optimizer_load(self, ctx):
         ckpt_engine = getattr(self.checkpoint_engine, 'ckpt_engine', None)
         try:
@@ -3493,6 +3505,7 @@ class DeepSpeedEngine(Module):
                 self.optimizer.checkpoint_event_prologue()
             zero_sd_list = prefetched.get('zero_sd_list')
             if zero_sd_list is not None:
+                zero_sd_list = self._merge_lsb16_optimizer_states(zero_sd_list)
                 self.optimizer.load_state_dict(state_dict_list=zero_sd_list,
                                                load_optimizer_states=True,
                                                load_from_fp32_weights=self.zero_load_from_fp32_weights(),
@@ -3848,6 +3861,7 @@ class DeepSpeedEngine(Module):
             zero_sd_list = self._get_all_zero_checkpoints(load_dir, tag)
             if zero_sd_list is None:
                 return False
+            zero_sd_list = self._merge_lsb16_optimizer_states(zero_sd_list)
 
         param_shapes = self._get_zero_param_shapes()
         self.optimizer.load_state_dict(state_dict_list=zero_sd_list,
@@ -3862,6 +3876,42 @@ class DeepSpeedEngine(Module):
         else:
             logger.info(f"loading {len(zero_sd_list)} zero partition checkpoints for rank {self.global_rank}")
         return True
+
+    def _merge_lsb16_optimizer_states(self, zero_sd_list):
+        """Merge the lsb16-extracted fp32 master streams back to exact fp32.
+
+        Called on the caller (main) thread at apply time: the background
+        prefetch only performed host I/O and returned lsb16 load handles. The
+        fp16/bf16 partition (fp16_partitioned_groups_flat, restored at stage 0)
+        is the high-bit container and is elementwise aligned with the fp32
+        master partitions (fp32_partitioned_groups_flat), so each group merges
+        from its own 16-bit counterpart. Non-lsb16 entries pass through."""
+        if not self._async_lsb16_layout_enabled() or not zero_sd_list:
+            return zero_sd_list
+        high_map = {}
+        for i, g in enumerate(self.optimizer.fp16_partitioned_groups_flat):
+            high_map[f"optimizer_state_dict|fp32_flat_groups|{i}"] = g
+        out = []
+        for sd in zero_sd_list:
+            if isinstance(sd, dict) and 'meta' in sd and 'segments' in sd:
+                merged = self.checkpoint_engine.merge_fp32_master(sd, high_map)
+                rebuilt = self.checkpoint_engine.rebuild_lsb16(sd, merged)
+                out.append(rebuilt[OPTIMIZER_STATE_DICT])
+            else:
+                out.append(sd)
+        prof = None
+        try:
+            prof = self.checkpoint_engine.lsb16_profile()
+        except AttributeError:
+            pass
+        if prof is not None:
+            m = prof.get("merge", {})
+            print(f"[merge-overhead rank{dist.get_rank()}] chunks={m.get('chunks', 0)} "
+                  f"elems={m.get('elems', 0)} wall={m.get('wall_ms', 0):.2f}ms "
+                  f"h2d={m.get('h2d_ms', 0):.2f}ms kernel={m.get('kernel_ms', 0):.2f}ms "
+                  f"last_kernel={m.get('last_kernel_ms', 0):.2f}ms drain={m.get('drain_ms', 0):.2f}ms",
+                  flush=True)
+        return out
 
     def _get_mp_rank_zero_checkpoint_names(self, load_dir, tag, mp_rank, dp_world_size, bf16_mode):
         zero_ckpt_names = []
@@ -3909,7 +3959,13 @@ class DeepSpeedEngine(Module):
                 _state = {OPTIMIZER_STATE_DICT: None}
             zero_sd_list.append(_state)
 
-        zero_optimizer_sd = [sd[OPTIMIZER_STATE_DICT] for sd in zero_sd_list]
+        # lsb16 layout: checkpoint_engine.load returns an extract handle
+        # (host-only restore); it is unwrapped later at apply time by
+        # _merge_lsb16_optimizer_states().
+        zero_optimizer_sd = [
+            sd[OPTIMIZER_STATE_DICT] if isinstance(sd, dict) and OPTIMIZER_STATE_DICT in sd else sd
+            for sd in zero_sd_list
+        ]
         logger.info(f"successfully read {len(zero_optimizer_sd)} ZeRO state_dicts for rank {self.global_rank}")
         return zero_optimizer_sd
 
@@ -4519,7 +4575,10 @@ class DeepSpeedEngine(Module):
     def _save_zero_checkpoint(self, save_path, tag):
         zero_checkpoint_name = self._get_zero_ckpt_name(save_path, tag)
         zero_sd = dict(optimizer_state_dict=self.optimizer.state_dict(), ds_config=self.config, ds_version=version)
-        if self._async_plain_optim_layout_enabled():
+        if self._async_lsb16_layout_enabled():
+            self.checkpoint_engine.save(zero_sd, zero_checkpoint_name, lsb16=True,
+                                        scheme='bf16' if self.bfloat16_enabled() else 'fp16')
+        elif self._async_plain_optim_layout_enabled():
             self.checkpoint_engine.save(zero_sd, zero_checkpoint_name, plain=True)
         else:
             self.checkpoint_engine.save(zero_sd, zero_checkpoint_name)

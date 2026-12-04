@@ -15,6 +15,8 @@ ASYNC_LOAD = "async_load"
 ASYNC_LOAD_DEFAULT = False
 HOT_WEIGHTS = "hot_weights"
 HOT_WEIGHTS_DEFAULT = False
+LSB16 = "lsb16"
+LSB16_DEFAULT = False
 
 
 class DeepSpeedDataStatesConfig(DeepSpeedConfigObject):
@@ -43,3 +45,10 @@ class DeepSpeedDataStatesConfig(DeepSpeedConfigObject):
         self.hot_weights = param_dict.get(HOT_WEIGHTS, HOT_WEIGHTS_DEFAULT)
         if isinstance(self.config, dict) and HOT_WEIGHTS in self.config:
             self.hot_weights = self.config.get(HOT_WEIGHTS, self.hot_weights)
+
+        # Controls whether the fp32 master partitions are stored as exact
+        # lsb16 + flag-head (+ tail) streams instead of full fp32 (stage 3,
+        # async load). Same key placement rules as async_load.
+        self.lsb16 = param_dict.get(LSB16, LSB16_DEFAULT)
+        if isinstance(self.config, dict) and LSB16 in self.config:
+            self.lsb16 = self.config.get(LSB16, self.lsb16)

@@ -32,14 +32,45 @@ class DataStatesCheckpointEngine(CheckpointEngine):
         self.commit_info = info
         return None
 
-    def save(self, state_dict, path: str, hot_backup=False, plain=False):
+    def save(self, state_dict, path: str, hot_backup=False, plain=False,
+             lsb16=False, scheme=None):
+        if lsb16:
+            # lsb16 layout: exact extract/merge pipeline for the fp32 master
+            # tensors (see cmpckp plan_extract_move.md).
+            self._lsb16_pipe().extract_save(state_dict, path,
+                                            scheme=scheme or 'fp16',
+                                            hot_backup=hot_backup)
+            return
         # This engine saves everything uncompressed (plain) already, so the
         # ``plain`` flag of the async layout is a no-op; it is accepted for
         # API parity with the casync engine.
         self.ckpt_engine.save(state_dict, path, hot_backup=hot_backup)
 
     def load(self, path: str, map_location=None):
+        if 'optim_states_lsb16' in path:
+            return self._lsb16_pipe().extract_load(path, map_location=map_location)
         return self.ckpt_engine.load(path, map_location)
+
+    def merge_fp32_master(self, loaded, high_map, out_map=None):
+        """GPU merge of the extracted master streams into exact fp32 tensors."""
+        return self._lsb16_pipe().merge_master(loaded, high_map=high_map,
+                                               out_map=out_map)
+
+    def rebuild_lsb16(self, loaded, merged, map_location=None):
+        """Reconstruct the nested state_dict from a loaded lsb16 handle."""
+        return self._lsb16_pipe().rebuild(loaded, merged,
+                                          map_location=map_location)
+
+    def lsb16_profile(self):
+        """Timing profile of the last extract_save() / merge_master() call."""
+        pipe = getattr(self, '_lsb16_pipeline', None)
+        return pipe.profile if pipe is not None else None
+
+    def _lsb16_pipe(self):
+        if getattr(self, '_lsb16_pipeline', None) is None:
+            from datastates.engines.engine_extract import Lsb16Pipeline
+            self._lsb16_pipeline = Lsb16Pipeline(self.ckpt_engine)
+        return self._lsb16_pipeline
 
     def commit(self, info: CheckpointCommitInfo):
         if info is None:
